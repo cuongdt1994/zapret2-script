@@ -11,7 +11,7 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2026.06.22-v5"
+readonly SCRIPT_VERSION="2026.06.22-v6"
 readonly REPO="bol-van/zapret2"
 readonly ZAPRET2_DIR="/opt/zapret2"
 readonly ROLLBACK_DIR="/opt/zapret2.rollback"
@@ -56,7 +56,7 @@ die()  { printf '\033[1;31m[FAIL]\033[0m %s\n' "$*" >&2; exit 1; }
 usage() {
   cat <<'EOF'
 Cách dùng:
-  sudo bash install_zapret2_vnpt_v5.sh [tùy chọn]
+  sudo bash install_zapret2_vnpt_v6.sh [tùy chọn]
 
 Cài đặt/cập nhật:
   --version TAG          Cài tag cụ thể. Mặc định tự lấy release mới nhất.
@@ -92,7 +92,7 @@ Khác:
   -h, --help
 
 Ví dụ đúng với mô hình hiện tại:
-  sudo bash install_zapret2_vnpt_v5.sh \
+  sudo bash install_zapret2_vnpt_v6.sh \
     --gateway-one-nic --iface ens160 \
     --lan-cidr 10.100.101.0/24 \
     --profile smooth
@@ -329,16 +329,15 @@ resolve_latest() {
   fi
 
   LATEST_TAG="$tag"
-  if [[ -n "$asset" ]]; then
-    DOWNLOAD_URL="$asset"
-    DOWNLOAD_KIND="release-asset"
-  elif [[ -n "$tarball" ]]; then
+  # On classic Ubuntu always prefer the complete source tree. Some release assets
+  # are embedded/minimal bundles and may omit systemd integration. Missing binaries
+  # are compiled locally before the active installation is touched.
+  if [[ -n "$tarball" ]]; then
     DOWNLOAD_URL="$tarball"
-    DOWNLOAD_KIND="source"
   else
     DOWNLOAD_URL="https://github.com/$REPO/archive/refs/tags/${tag}.tar.gz"
-    DOWNLOAD_KIND="source"
   fi
+  DOWNLOAD_KIND="source-full"
   return 0
 }
 
@@ -470,7 +469,7 @@ write_config_to() {
   esac
 
   cat > "$target/config" <<EOF
-# Managed by install_zapret2_vnpt_v5.sh $SCRIPT_VERSION
+# Managed by install_zapret2_vnpt_v6.sh $SCRIPT_VERSION
 # Profile: $profile
 # smooth = hostlist + autohostlist, avoids tampering with normal sites.
 # all    = apply strategy to all detected HTTP/TLS/QUIC payloads.
@@ -537,6 +536,10 @@ EOF
 
 preflight_stage() {
   local target="$1" missing=""
+  [[ -f "$target/init.d/sysv/zapret2" ]] || die "Archive thiếu init.d/sysv/zapret2."
+  [[ -f "$target/lua/zapret-lib.lua" ]] || die "Archive thiếu lua/zapret-lib.lua."
+  [[ -f "$target/lua/zapret-antidpi.lua" ]] || die "Archive thiếu lua/zapret-antidpi.lua."
+  chmod +x "$target/init.d/sysv/zapret2" 2>/dev/null || true
   bash -n "$target/init.d/sysv/zapret2" || die "init script Zapret2 lỗi cú pháp."
   bash -n "$target/install_bin.sh" || die "install_bin.sh lỗi cú pháp."
 
@@ -553,7 +556,7 @@ preflight_stage() {
 
 prepare_stage() {
   local stage="$1" temp archive extracted root
-  temp="$(mktemp -d /tmp/zapret2-v5.XXXXXX)"
+  temp="$(mktemp -d /tmp/zapret2-v6.XXXXXX)"
   archive="$temp/archive"
   extracted="$temp/extracted"
   prepare_archive "$DOWNLOAD_URL" "$archive"
@@ -649,15 +652,53 @@ EOF
   systemctl enable --now zapret2-onearm-router.service
 }
 
+install_zapret_service_unit() {
+  local base="${1:-$ZAPRET2_DIR}"
+  local source_unit="$base/init.d/systemd/zapret2.service"
+
+  [[ -x "$base/init.d/sysv/zapret2" ]] || {
+    warn "Thiếu $base/init.d/sysv/zapret2; không thể tạo service."
+    return 1
+  }
+
+  if [[ -f "$source_unit" ]]; then
+    install -m 0644 "$source_unit" /etc/systemd/system/zapret2.service
+  else
+    # Some release/embedded archives omit init.d/systemd. Generate the same
+    # systemd wrapper used by upstream instead of failing the installation.
+    warn "Archive không có init.d/systemd/zapret2.service; tự tạo unit systemd chuẩn."
+    cat > /etc/systemd/system/zapret2.service <<EOF
+[Unit]
+Description=Zapret2 DPI bypass
+After=network-online.target zapret2-onearm-router.service
+Wants=network-online.target
+
+[Service]
+Type=forking
+Restart=no
+TimeoutSec=30sec
+IgnoreSIGPIPE=no
+GuessMainPID=no
+RemainAfterExit=no
+ExecStart=$base/init.d/sysv/zapret2 start
+ExecStop=$base/init.d/sysv/zapret2 stop
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    chmod 0644 /etc/systemd/system/zapret2.service
+  fi
+}
+
 install_zapret_service() {
-  install -m 0644 "$ZAPRET2_DIR/init.d/systemd/zapret2.service" /etc/systemd/system/zapret2.service
+  install_zapret_service_unit "$ZAPRET2_DIR" || return 1
   systemctl disable --now zapret2-list-update.timer >/dev/null 2>&1 || true
   systemctl daemon-reload
   systemctl enable zapret2.service >/dev/null
   systemctl restart zapret2.service
   sleep 2
   systemctl is-active --quiet zapret2.service || return 1
-  pgrep -af nfqws2 >/dev/null 2>&1 || return 1
+  pgrep -af '[n]fqws2' >/dev/null 2>&1 || return 1
 }
 
 restore_rollback() {
@@ -666,7 +707,7 @@ restore_rollback() {
   rm -rf "$ZAPRET2_DIR"
   if [[ -d "$ROLLBACK_DIR" ]]; then
     mv "$ROLLBACK_DIR" "$ZAPRET2_DIR"
-    install -m 0644 "$ZAPRET2_DIR/init.d/systemd/zapret2.service" /etc/systemd/system/zapret2.service
+    install_zapret_service_unit "$ZAPRET2_DIR" || true
     systemctl daemon-reload
     systemctl restart zapret2.service || true
   fi
@@ -814,17 +855,24 @@ run_connectivity_tests() {
     fi
   done
 
-  if curl --version 2>/dev/null | grep -q 'HTTP3'; then
+  if curl --version 2>/dev/null | grep -Eq '(^|[[:space:]])HTTP3([[:space:]]|$)|Features:.*HTTP3'; then
     for domain in xvideos.com pornhub.com; do
       if curl -4 -sS --http3-only -L --connect-timeout 6 --max-time 20 \
           -A "$USER_AGENT" -o /dev/null "https://$domain/"; then
         ok "$domain QUIC/HTTP3"
       else
-        warn "$domain QUIC/HTTP3 thất bại; trình duyệt có thể tự fallback TCP/TLS."
+        warn "$domain QUIC/HTTP3 không thành công; trình duyệt vẫn có thể fallback TCP/TLS."
       fi
     done
   else
-    warn "curl hệ thống không có HTTP/3; UDP 443 vẫn được cấu hình nhưng chưa đo trực tiếp QUIC."
+    log "curl của Ubuntu không có HTTP/3; bỏ qua phép đo QUIC trực tiếp (không phải lỗi)."
+    if [[ "$FWTYPE" == "nftables" ]] && nft list table inet zapret2 2>/dev/null | grep -Eq 'udp dport 443|udp.*443'; then
+      ok "Rule UDP/443 của Zapret2 đã được cài trong nftables."
+    elif [[ "$FWTYPE" == "iptables" ]] && iptables-save -t mangle 2>/dev/null | grep -Eq -- '--dport 443.*NFQUEUE'; then
+      ok "Rule UDP/443 của Zapret2 đã được cài trong iptables."
+    else
+      warn "Chưa xác nhận được rule UDP/443 trong firewall; kiểm tra cấu hình Zapret2."
+    fi
   fi
 
   (( failed == 0 ))
